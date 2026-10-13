@@ -167,6 +167,91 @@ pub fn read(cfg: &Config, path: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("could not read the file: {e}"))
 }
 
+pub fn open_read(cfg: &Config, path: &str) -> Result<reqwest::blocking::Response, String> {
+    let url = cfg.address_of(path);
+    let response = authorised(client()?.get(&url), cfg)
+        .send()
+        .map_err(|e| format!("GET failed: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("the server answered {status}"));
+    }
+    Ok(response)
+}
+
+pub fn open_write(
+    cfg: &Config,
+    path: &str,
+) -> Result<(Sending, std::thread::JoinHandle<Result<(), String>>), String> {
+    let url = cfg.address_of(path);
+    let user = cfg.user.clone();
+    let pass = cfg.pass.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let client = client()?;
+    let sending = std::thread::spawn(move || {
+        let body = reqwest::blocking::Body::new(Piped {
+            rx,
+            held: Vec::new(),
+            at: 0,
+        });
+        let mut request = client.put(&url).body(body);
+        if let Some(user) = user {
+            request = request.basic_auth(user, pass);
+        }
+        let response = request.send().map_err(|e| format!("PUT failed: {e}"))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(format!("the server answered {status}"))
+        }
+    });
+    Ok((Sending { tx: Some(tx) }, sending))
+}
+
+pub struct Sending {
+    tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+}
+
+impl Sending {
+    pub fn put(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match self.tx.as_ref() {
+            Some(tx) => tx
+                .send(bytes.to_vec())
+                .map_err(|_| "the upload stopped".to_string()),
+            None => Err("the upload is already finished".to_string()),
+        }
+    }
+
+    pub fn done(&mut self) {
+        self.tx = None;
+    }
+}
+
+struct Piped {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    held: Vec<u8>,
+    at: usize,
+}
+
+impl std::io::Read for Piped {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.held.len() {
+            match self.rx.recv() {
+                Ok(next) => {
+                    self.held = next;
+                    self.at = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let giving = (self.held.len() - self.at).min(into.len());
+        into[..giving].copy_from_slice(&self.held[self.at..self.at + giving]);
+        self.at += giving;
+        Ok(giving)
+    }
+}
+
 pub fn write(cfg: &Config, path: &str, bytes: Vec<u8>) -> Result<(), String> {
     let url = cfg.address_of(path);
     let response = authorised(client()?.put(&url).body(bytes), cfg)
@@ -200,6 +285,26 @@ pub fn remove(cfg: &Config, path: &str) -> Result<(), String> {
         .map_err(|e| format!("DELETE failed: {e}"))?;
     let status = response.status();
     if status.is_success() || status.as_u16() == 404 {
+        Ok(())
+    } else {
+        Err(format!("the server answered {status}"))
+    }
+}
+
+pub fn copy_within(cfg: &Config, from: &str, to: &str) -> Result<(), String> {
+    let source = cfg.address_of(from);
+    let target = cfg.address_of(to);
+    let response = authorised(
+        client()?
+            .request(method(b"COPY")?, &source)
+            .header("Destination", target)
+            .header("Overwrite", "T"),
+        cfg,
+    )
+    .send()
+    .map_err(|e| format!("COPY failed: {e}"))?;
+    let status = response.status();
+    if status.is_success() {
         Ok(())
     } else {
         Err(format!("the server answered {status}"))

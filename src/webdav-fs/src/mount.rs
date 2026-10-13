@@ -118,6 +118,116 @@ pub extern "C" fn list(handle: IcFsHandle, path: *const c_char) -> IcListing {
     .unwrap_or(IcListing::EMPTY)
 }
 
+struct Streaming {
+    transfer: Transfer,
+    owner: IcFsHandle,
+}
+
+enum Transfer {
+    Reading(reqwest::blocking::Response),
+    Writing {
+        sending: dav::Sending,
+        thread: std::thread::JoinHandle<Result<(), String>>,
+    },
+}
+
+pub extern "C" fn stream_open(
+    handle: IcFsHandle,
+    path: *const c_char,
+    mode: u32,
+) -> ic_plugin_api::IcFsStream {
+    let path = wanted(path);
+    let opened = held(handle, |mounted| {
+        if mode == ic_plugin_api::IC_OPEN_READ {
+            dav::open_read(&mounted.config, &path).map(Transfer::Reading)
+        } else {
+            dav::open_write(&mounted.config, &path)
+                .map(|(sending, thread)| Transfer::Writing { sending, thread })
+        }
+    });
+    match opened {
+        Some(Ok(transfer)) => Box::into_raw(Box::new(Streaming {
+            transfer,
+            owner: handle,
+        })) as ic_plugin_api::IcFsStream,
+        Some(Err(reason)) => {
+            let _ = held(handle, |mounted| mounted.remember(reason));
+            std::ptr::null_mut()
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
+pub extern "C" fn stream_read(stream: ic_plugin_api::IcFsStream, into: *mut u8, len: u64) -> i64 {
+    if stream.is_null() || into.is_null() {
+        return -1;
+    }
+    let open = unsafe { &mut *(stream as *mut Streaming) };
+    let Transfer::Reading(response) = &mut open.transfer else {
+        return -1;
+    };
+    let room = unsafe { std::slice::from_raw_parts_mut(into, len as usize) };
+    match std::io::Read::read(response, room) {
+        Ok(got) => got as i64,
+        Err(e) => {
+            let _ = held(open.owner, |mounted| mounted.remember(e.to_string()));
+            -1
+        }
+    }
+}
+
+pub extern "C" fn stream_write(
+    stream: ic_plugin_api::IcFsStream,
+    from: *const u8,
+    len: u64,
+) -> i64 {
+    if stream.is_null() || from.is_null() {
+        return -1;
+    }
+    let open = unsafe { &mut *(stream as *mut Streaming) };
+    let Transfer::Writing { sending, .. } = &mut open.transfer else {
+        return -1;
+    };
+    let body = unsafe { std::slice::from_raw_parts(from, len as usize) };
+    match sending.put(body) {
+        Ok(()) => len as i64,
+        Err(reason) => {
+            let _ = held(open.owner, |mounted| mounted.remember(reason));
+            -1
+        }
+    }
+}
+
+pub extern "C" fn stream_close(stream: ic_plugin_api::IcFsStream) -> c_int {
+    if stream.is_null() {
+        return IC_ERR_INIT_FAILED;
+    }
+    let open = unsafe { Box::from_raw(stream as *mut Streaming) };
+    let owner = open.owner;
+    match open.transfer {
+        Transfer::Reading(_) => IC_OK,
+        Transfer::Writing {
+            mut sending,
+            thread,
+        } => {
+            sending.done();
+            match thread.join() {
+                Ok(Ok(())) => IC_OK,
+                Ok(Err(reason)) => {
+                    let _ = held(owner, |mounted| mounted.remember(reason));
+                    IC_ERR_INIT_FAILED
+                }
+                Err(_) => {
+                    let _ = held(owner, |mounted| {
+                        mounted.remember("the upload stopped unexpectedly".to_string())
+                    });
+                    IC_ERR_INIT_FAILED
+                }
+            }
+        }
+    }
+}
+
 pub extern "C" fn read(handle: IcFsHandle, path: *const c_char) -> IcBytes {
     let path = wanted(path);
     held(handle, |mounted| match dav::read(&mounted.config, &path) {
@@ -193,6 +303,17 @@ pub extern "C" fn remove(handle: IcFsHandle, path: *const c_char) -> c_int {
     reported(handle, outcome)
 }
 
+pub extern "C" fn copy_within(
+    handle: IcFsHandle,
+    from: *const c_char,
+    to: *const c_char,
+) -> c_int {
+    let (from, to) = (wanted(from), wanted(to));
+    let outcome = held(handle, |mounted| dav::copy_within(&mounted.config, &from, &to))
+        .unwrap_or_else(|| Err("no connection".to_string()));
+    reported(handle, outcome)
+}
+
 pub extern "C" fn rename(handle: IcFsHandle, from: *const c_char, to: *const c_char) -> c_int {
     let (from, to) = (wanted(from), wanted(to));
     let outcome = held(handle, |mounted| dav::rename(&mounted.config, &from, &to))
@@ -232,6 +353,12 @@ pub fn vtable() -> IcFsVTable {
         action_state: None,
         cell_clicked: None,
         set_permissions: None,
+        stream_open: Some(stream_open),
+        stream_read: Some(stream_read),
+        stream_write: Some(stream_write),
+        stream_close: Some(stream_close),
+        copy_within: Some(copy_within),
+        on_disk: None,
     }
 }
 
