@@ -47,6 +47,16 @@ fn text_of(settings: &serde_json::Value, key: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+fn limit_of(settings: &serde_json::Value, key: &str) -> Option<std::time::Duration> {
+    match text_of(settings, key)
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(20)
+    {
+        0 => None,
+        secs => Some(std::time::Duration::from_secs(secs)),
+    }
+}
+
 pub extern "C" fn open(bytes: *const u8, len: u64, _user_data: *mut c_void) -> IcFsHandle {
     if bytes.is_null() || len == 0 {
         return std::ptr::null_mut();
@@ -58,11 +68,19 @@ pub extern "C" fn open(bytes: *const u8, len: u64, _user_data: *mut c_void) -> I
     let Some(url) = text_of(&settings, "url").or_else(|| text_of(&settings, "host")) else {
         return std::ptr::null_mut();
     };
+    let connect = limit_of(&settings, "ic.connect_timeout_secs");
+    let silence = limit_of(&settings, "ic.request_timeout_secs");
+    let (Ok(client), Ok(reader)) = (dav::client(connect, None), dav::client(connect, silence))
+    else {
+        return std::ptr::null_mut();
+    };
     let mounted = Box::new(Mounted {
         config: dav::Config {
             url,
             user: text_of(&settings, "user"),
             pass: text_of(&settings, "pass"),
+            client,
+            reader,
         },
         names: Vec::new(),
         entries: Vec::new(),
@@ -135,6 +153,7 @@ pub extern "C" fn stream_open(
     handle: IcFsHandle,
     path: *const c_char,
     mode: u32,
+    _size: u64,
 ) -> ic_plugin_api::IcFsStream {
     let path = wanted(path);
     let opened = held(handle, |mounted| {
@@ -224,6 +243,27 @@ pub extern "C" fn stream_close(stream: ic_plugin_api::IcFsStream) -> c_int {
                     IC_ERR_INIT_FAILED
                 }
             }
+        }
+    }
+}
+
+pub extern "C" fn stream_abort(stream: ic_plugin_api::IcFsStream) {
+    if stream.is_null() {
+        return;
+    }
+    let open = unsafe { Box::from_raw(stream as *mut Streaming) };
+    if let Transfer::Writing {
+        mut sending,
+        thread,
+    } = open.transfer
+    {
+        sending.abort();
+        let given_up = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !thread.is_finished() && std::time::Instant::now() < given_up {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if thread.is_finished() {
+            let _ = thread.join();
         }
     }
 }
@@ -359,6 +399,7 @@ pub fn vtable() -> IcFsVTable {
         stream_close: Some(stream_close),
         copy_within: Some(copy_within),
         on_disk: None,
+        stream_abort: Some(stream_abort),
     }
 }
 
