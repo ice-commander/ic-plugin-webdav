@@ -30,37 +30,37 @@ set:
 | new folder | `MKCOL` |
 | delete | `DELETE`, where a 404 counts as done |
 | rename | `MOVE` with `Destination` and `Overwrite: T` |
+| copy inside the server | `COPY`, the same way |
 
 The mount reports itself writable. A failed call keeps its reason on the handle,
-and `last_error` returns it.
+and `last_error` returns it. Files travel piece by piece; an upload that is
+abandoned breaks its connection off, so the server never takes it for a whole
+file.
 
-The `PROPFIND` answer is read without an XML parser: the `D:` and `d:` prefixes
-are stripped, then each `response` is searched for `href`, `getlastmodified`,
-`getcontentlength` and `collection`. `href` is percent-decoded, and the folder
-that was asked about is dropped from its own listing. `getlastmodified` is
-parsed as RFC 2822, which covers the HTTP date the specification requires; any
-other format reads as zero.
+A server that wants a slash after a folder is asked again with one. Any other
+redirect of a call that changes something is reported, not followed.
+
+The connect and response limits come from the application: 20 seconds unless it
+says otherwise, and 0 is no limit. The response limit is for a server that falls
+silent, not for the whole file.
+
+The `PROPFIND` answer goes through an XML parser, so the server may give the
+`DAV:` names any prefix. Each `response` is searched for `href`,
+`getlastmodified`, `getcontentlength` and `collection`. `href` is
+percent-decoded, and the folder that was asked about is dropped from its own
+listing. `getlastmodified` is parsed as RFC 2822, which covers the HTTP date the
+specification requires; any other format reads as zero.
 
 There is no shell, and the filesystem cannot be opened inside a file of another
 one.
 
 ## Known limitations
 
-- The mount reads only `url` (or `host` when `url` is missing), `user` and
-  `pass`. `port` is stored but not used; the port comes from the URL.
+- Of the form, the mount reads only `url` (or `host` when `url` is missing),
+  `user` and `pass`. `port` is stored but not used; the port comes from the URL.
   `remote_path` is applied by the host, not by the mount.
-- No timeout is set, so `reqwest`'s blocking default of 30 seconds applies to
-  each request including its body: a file that takes longer to download or
-  upload fails.
-- Files are read and written whole, in memory, with no progress reported.
-- Every call builds a new HTTP client, so no connection is reused between calls.
 - TLS trusts only the bundled webpki root certificates, not the system store,
   and there is no option to accept a self-signed certificate.
-- Paths go into the URL as they are: names containing `#`, `?` or `%` are not
-  escaped, and the `MOVE` `Destination` is not percent-encoded.
-- Elements under a namespace prefix other than `D:`/`d:` are not recognised.
-  Such a server's entries lose their size, date or folder flag, and the listing
-  breaks (empty, or at most one entry) if `href` or `response` carry the prefix.
 - The tests check opening, the operation table and host refusal; none of them
   talks to a server or exercises the `PROPFIND` parser.
 

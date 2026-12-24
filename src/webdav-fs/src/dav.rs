@@ -1,3 +1,8 @@
+use ic_plugin_connection::Entry;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use reqwest::blocking::Response;
+use reqwest::{StatusCode, Url};
+use roxmltree::{Document, Node};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,39 +15,38 @@ pub struct Config {
     pub reader: reqwest::blocking::Client,
 }
 
-pub struct Entry {
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub modified: u64,
-}
+const KEPT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'/');
 
 fn percent_decode(text: &str) -> String {
-    let mut bytes = Vec::new();
-    let mut source = text.as_bytes().iter();
-    while let Some(&c) = source.next() {
-        if c == b'%' {
-            if let (Some(&high), Some(&low)) = (source.next(), source.next()) {
-                if let Ok(pair) = String::from_utf8(vec![high, low]) {
-                    if let Ok(byte) = u8::from_str_radix(&pair, 16) {
-                        bytes.push(byte);
-                        continue;
-                    }
-                }
-            }
-        }
-        bytes.push(c);
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
+    percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
 
-fn tag_content(segment: &str, tag: &str) -> Option<String> {
-    let opening = format!("<{tag}");
-    let closing = format!("</{tag}>");
-    let start = segment.find(&opening)?;
-    let after = start + segment[start..].find('>')? + 1;
-    let end = after + segment[after..].find(&closing)?;
-    Some(segment[after..end].trim().to_string())
+fn path_of(href: &str) -> String {
+    let path = Url::parse(href)
+        .map(|parsed| percent_decode(parsed.path()))
+        .unwrap_or_else(|_| percent_decode(href));
+    path.trim_end_matches('/').to_string()
+}
+
+fn tagged<'a, 'input: 'a>(
+    within: Node<'a, 'input>,
+    tag: &'a str,
+) -> impl Iterator<Item = Node<'a, 'input>> + 'a {
+    within
+        .descendants()
+        .filter(move |node| node.tag_name().name() == tag)
+}
+
+fn tag_content<'a>(within: Node<'a, '_>, tag: &'a str) -> Option<&'a str> {
+    tagged(within, tag)
+        .filter_map(|node| node.text())
+        .map(str::trim)
+        .find(|text| !text.is_empty())
 }
 
 fn seconds_of(raw: &str) -> u64 {
@@ -57,26 +61,44 @@ fn seconds_of(raw: &str) -> u64 {
 impl Config {
     pub fn address_of(&self, path: &str) -> String {
         let mut url = self.url.trim_end_matches('/').to_string();
-        let wanted = path.trim_start_matches(['/', '\\']);
+        let path = if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_string()
+        };
+        let wanted = path.trim_matches('/');
         if !wanted.is_empty() {
             url.push('/');
-            url.push_str(&wanted.replace('\\', "/"));
+            url.extend(utf8_percent_encode(wanted, KEPT));
         }
         url
     }
 }
 
-pub fn client(
+fn builder(connect: Option<Duration>) -> reqwest::blocking::ClientBuilder {
+    let builder = reqwest::blocking::Client::builder().pool_max_idle_per_host(10);
+    match connect {
+        Some(d) => builder.connect_timeout(d),
+        None => builder,
+    }
+}
+
+pub fn client(connect: Option<Duration>) -> Result<reqwest::blocking::Client, String> {
+    builder(connect)
+        .timeout(None)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+pub fn reader(
     connect: Option<Duration>,
     silence: Option<Duration>,
 ) -> Result<reqwest::blocking::Client, String> {
-    let mut builder = reqwest::blocking::Client::builder()
-        .pool_max_idle_per_host(10)
-        .timeout(silence);
-    if let Some(d) = connect {
-        builder = builder.connect_timeout(d);
-    }
-    builder.build().map_err(|e| e.to_string())
+    builder(connect)
+        .timeout(silence)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 fn authorised(
@@ -90,15 +112,83 @@ fn authorised(
     }
 }
 
-fn method(name: &[u8]) -> Result<reqwest::Method, String> {
-    reqwest::Method::from_bytes(name).map_err(|e| e.to_string())
+fn method(name: &str) -> Result<reqwest::Method, String> {
+    reqwest::Method::from_bytes(name.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn moved_to(response: &Response) -> Option<Url> {
+    if !response.status().is_redirection() {
+        return None;
+    }
+    let location = response.headers().get(reqwest::header::LOCATION)?;
+    response.url().join(location.to_str().ok()?).ok()
+}
+
+fn wants_a_slash(response: &Response) -> bool {
+    moved_to(response).is_some_and(|moved| {
+        let asked = percent_decode(response.url().path());
+        percent_decode(moved.path()) == format!("{asked}/")
+    })
+}
+
+fn ask(
+    cfg: &Config,
+    name: &str,
+    path: &str,
+    destination: Option<&str>,
+) -> Result<Response, String> {
+    let method = method(name)?;
+    let send = |url: &str| {
+        let mut request = cfg.client.request(method.clone(), url);
+        if let Some(to) = destination {
+            request = request
+                .header("Destination", cfg.address_of(to))
+                .header("Overwrite", "T");
+        }
+        authorised(request, cfg)
+            .send()
+            .map_err(|e| format!("{name} failed: {e}"))
+    };
+    let url = cfg.address_of(path);
+    let response = send(&url)?;
+    if wants_a_slash(&response) {
+        return send(&format!("{url}/"));
+    }
+    Ok(response)
+}
+
+fn judged(response: Response) -> Result<(), String> {
+    let status = response.status();
+    if status == StatusCode::MULTI_STATUS {
+        return each_judged(&response.text().map_err(|e| e.to_string())?);
+    }
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(match moved_to(&response) {
+        Some(moved) => format!("the server moved it to {moved}"),
+        None => format!("the server answered {status}"),
+    })
+}
+
+fn each_judged(answer: &str) -> Result<(), String> {
+    let document = Document::parse(answer).map_err(|e| e.to_string())?;
+    for part in tagged(document.root_element(), "response") {
+        let status = tag_content(part, "status").unwrap_or_default();
+        let code = status.split_whitespace().nth(1).unwrap_or_default();
+        if !code.starts_with('2') {
+            let href = tag_content(part, "href").unwrap_or_default();
+            return Err(format!("{}: {status}", path_of(href)));
+        }
+    }
+    Ok(())
 }
 
 pub fn list(cfg: &Config, path: &str) -> Result<Vec<Entry>, String> {
-    let url = cfg.address_of(path);
+    let url = Url::parse(&format!("{}/", cfg.address_of(path))).map_err(|e| e.to_string())?;
     let mut response = authorised(
         cfg.reader
-            .request(method(b"PROPFIND")?, &url)
+            .request(method("PROPFIND")?, url.clone())
             .header("Depth", "1")
             .header("Content-Type", "application/xml"),
         cfg,
@@ -106,6 +196,10 @@ pub fn list(cfg: &Config, path: &str) -> Result<Vec<Entry>, String> {
     .send()
     .map_err(|e| format!("PROPFIND failed: {e}"))?;
 
+    let arrived = response.url();
+    if (arrived.origin(), arrived.path()) != (url.origin(), url.path()) {
+        return Err(format!("the server moved it to {arrived}"));
+    }
     let status = response.status();
     if !status.is_success() {
         return Err(format!("the server answered {status}"));
@@ -113,50 +207,38 @@ pub fn list(cfg: &Config, path: &str) -> Result<Vec<Entry>, String> {
     let mut answer = Vec::new();
     std::io::Read::read_to_end(&mut response, &mut answer)
         .map_err(|e| format!("could not read the answer: {e}"))?;
-    let body = String::from_utf8_lossy(&answer)
-        .replace("<D:", "<")
-        .replace("<d:", "<")
-        .replace("</D:", "</")
-        .replace("</d:", "</");
+    let answer = String::from_utf8_lossy(&answer);
+    let document =
+        Document::parse(&answer).map_err(|e| format!("the answer is not a listing: {e}"))?;
+    let listing = document.root_element();
+    if listing.tag_name().name() != "multistatus" {
+        return Err("the answer is not a listing".to_string());
+    }
 
-    let here = reqwest::Url::parse(&url)
-        .map(|parsed| percent_decode(parsed.path()))
-        .unwrap_or_else(|_| percent_decode(&url));
-    let here = here.trim_end_matches('/').to_string();
-
+    let here = path_of(url.as_str());
     let mut found = Vec::new();
-    for segment in body.split("</response>") {
-        if !segment.contains("<href") {
-            continue;
-        }
-        let Some(href) = tag_content(segment, "href") else {
+    for part in tagged(listing, "response") {
+        let Some(href) = tag_content(part, "href") else {
             continue;
         };
-        if href.is_empty() {
-            continue;
-        }
-        let decoded = reqwest::Url::parse(&href)
-            .map(|parsed| percent_decode(parsed.path()))
-            .unwrap_or_else(|_| percent_decode(&href));
-        let trimmed = decoded.trim_end_matches('/');
-        let is_dir = segment.contains("<collection>")
-            || segment.contains("<collection/>")
-            || segment.contains("<collection ");
-        if trimmed == here {
+        let at = path_of(href);
+        let is_dir =
+            tagged(part, "resourcetype").any(|kind| tagged(kind, "collection").next().is_some());
+        if at == here {
             if !is_dir {
                 return Err(format!("{path} is a file, not a folder"));
             }
             continue;
         }
-        let name = trimmed.rsplit('/').next().unwrap_or_default().to_string();
+        let name = at.rsplit('/').next().unwrap_or_default().to_string();
         if name.is_empty() {
             continue;
         }
-        let modified = seconds_of(&tag_content(segment, "getlastmodified").unwrap_or_default());
+        let modified = seconds_of(tag_content(part, "getlastmodified").unwrap_or_default());
         let size = if is_dir {
             0
         } else {
-            tag_content(segment, "getcontentlength")
+            tag_content(part, "getcontentlength")
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(0)
         };
@@ -165,6 +247,7 @@ pub fn list(cfg: &Config, path: &str) -> Result<Vec<Entry>, String> {
             is_dir,
             size,
             modified,
+            ..Entry::default()
         });
     }
     Ok(found)
@@ -221,13 +304,7 @@ pub fn open_write(
         if let Some(user) = user {
             request = request.basic_auth(user, pass);
         }
-        let response = request.send().map_err(|e| format!("PUT failed: {e}"))?;
-        let status = response.status();
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(format!("the server answered {status}"))
-        }
+        judged(request.send().map_err(|e| format!("PUT failed: {e}"))?)
     });
     Ok((
         Sending {
@@ -302,76 +379,25 @@ pub fn write(cfg: &Config, path: &str, bytes: Vec<u8>) -> Result<(), String> {
     let response = authorised(cfg.client.put(&url).body(bytes), cfg)
         .send()
         .map_err(|e| format!("PUT failed: {e}"))?;
-    let status = response.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("the server answered {status}"))
-    }
+    judged(response)
 }
 
 pub fn create_dir(cfg: &Config, path: &str) -> Result<(), String> {
-    let url = cfg.address_of(path);
-    let response = authorised(cfg.client.request(method(b"MKCOL")?, &url), cfg)
-        .send()
-        .map_err(|e| format!("MKCOL failed: {e}"))?;
-    let status = response.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("the server answered {status}"))
-    }
+    judged(ask(cfg, "MKCOL", path, None)?)
 }
 
 pub fn remove(cfg: &Config, path: &str) -> Result<(), String> {
-    let url = cfg.address_of(path);
-    let response = authorised(cfg.client.delete(&url), cfg)
-        .send()
-        .map_err(|e| format!("DELETE failed: {e}"))?;
-    let status = response.status();
-    if status.is_success() || status.as_u16() == 404 {
-        Ok(())
-    } else {
-        Err(format!("the server answered {status}"))
+    let response = ask(cfg, "DELETE", path, None)?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(());
     }
+    judged(response)
 }
 
 pub fn copy_within(cfg: &Config, from: &str, to: &str) -> Result<(), String> {
-    let source = cfg.address_of(from);
-    let target = cfg.address_of(to);
-    let response = authorised(
-        cfg.client
-            .request(method(b"COPY")?, &source)
-            .header("Destination", target)
-            .header("Overwrite", "T"),
-        cfg,
-    )
-    .send()
-    .map_err(|e| format!("COPY failed: {e}"))?;
-    let status = response.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("the server answered {status}"))
-    }
+    judged(ask(cfg, "COPY", from, Some(to))?)
 }
 
 pub fn rename(cfg: &Config, from: &str, to: &str) -> Result<(), String> {
-    let source = cfg.address_of(from);
-    let target = cfg.address_of(to);
-    let response = authorised(
-        cfg.client
-            .request(method(b"MOVE")?, &source)
-            .header("Destination", target)
-            .header("Overwrite", "T"),
-        cfg,
-    )
-    .send()
-    .map_err(|e| format!("MOVE failed: {e}"))?;
-    let status = response.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("the server answered {status}"))
-    }
+    judged(ask(cfg, "MOVE", from, Some(to))?)
 }

@@ -3,9 +3,8 @@ members = ["src/webdav-fs"]
 resolver = "2"
 
 [workspace.dependencies]
-serde_json = "1.0"
-
 ic-plugin-api = { git = "https://github.com/ice-commander/plugin-api.git", branch = "main" }
+ic-plugin-connection = { git = "https://github.com/ice-commander/plugin-api.git", branch = "main" }
 
 [profile.release]
 opt-level = "z"
